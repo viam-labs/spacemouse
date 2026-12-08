@@ -3,6 +3,7 @@ package jog
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"sync"
@@ -15,6 +16,7 @@ import (
 	"go.viam.com/rdk/logging"
 	"go.viam.com/rdk/referenceframe"
 	"go.viam.com/rdk/resource"
+	"go.viam.com/rdk/robot/framesystem"
 	"go.viam.com/rdk/services/generic"
 	"go.viam.com/rdk/services/motion"
 	"go.viam.com/rdk/spatialmath"
@@ -32,6 +34,7 @@ const (
 	defaultMaxJointVelDegsPerSec = 90.0
 	defaultMotionName            = "motion"
 	defaultGripperButton         = "ButtonMenu"
+	defaultInputTimeoutMs        = 300.0
 
 	posDeadbandMM  = 1.0
 	rotDeadbandDeg = 1.0
@@ -61,6 +64,22 @@ type Config struct {
 	RotationDegPerSec     *float64 `json:"rotation_deg_per_sec,omitempty"`
 	TickHz                *float64 `json:"tick_hz,omitempty"`
 	MaxJointVelDegsPerSec *float64 `json:"max_joint_vel_degs_per_sec,omitempty"`
+	AutoStart             *bool    `json:"auto_start,omitempty"`
+
+	// Streamed selects driving the arm with one continuous streamed move per
+	// jog instead of the motion service's teleop pipeline.
+	Streamed                       *bool    `json:"streamed,omitempty"`
+	StreamedMaxJointVelDegsPerSec  *float64 `json:"streamed_max_joint_vel_degs_per_sec,omitempty"`
+	StreamedMaxJointAccDegsPerSec2 *float64 `json:"streamed_max_joint_acc_degs_per_sec2,omitempty"`
+	StreamedRunwayMs               *float64 `json:"streamed_runway_ms,omitempty"`
+	StreamedMaxLagMs               *float64 `json:"streamed_max_lag_ms,omitempty"`
+	StreamedCollisionCheck         *bool    `json:"streamed_collision_check,omitempty"`
+	StreamedCollisionMarginMM      *float64 `json:"streamed_collision_margin_mm,omitempty"`
+	StreamedAllowEmptyWorld        *bool    `json:"streamed_allow_empty_world,omitempty"`
+	StreamedStartAllowanceMs       *float64 `json:"streamed_start_allowance_ms,omitempty"`
+	// InputTimeoutMs is how long the streamed path keeps acting on the axis
+	// values after the last axis event. Zero turns the timeout off.
+	InputTimeoutMs *float64 `json:"input_timeout_ms,omitempty"`
 }
 
 // Validate returns the deps the service requires.
@@ -70,6 +89,27 @@ func (c *Config) Validate(path string) ([]string, []string, error) {
 	}
 	if c.InputName == "" {
 		return nil, nil, resource.NewConfigValidationFieldRequiredError(path, "input_controller")
+	}
+	for name, value := range map[string]*float64{
+		"streamed_max_joint_vel_degs_per_sec":  c.StreamedMaxJointVelDegsPerSec,
+		"streamed_max_joint_acc_degs_per_sec2": c.StreamedMaxJointAccDegsPerSec2,
+		"streamed_max_lag_ms":                  c.StreamedMaxLagMs,
+		"streamed_collision_margin_mm":         c.StreamedCollisionMarginMM,
+	} {
+		if value != nil && *value <= 0 {
+			return nil, nil, resource.NewConfigValidationError(path, fmt.Errorf("%s must be positive", name))
+		}
+	}
+	if c.InputTimeoutMs != nil && *c.InputTimeoutMs < 0 {
+		return nil, nil, resource.NewConfigValidationError(path, errors.New("input_timeout_ms must not be negative"))
+	}
+	if c.StreamedStartAllowanceMs != nil && *c.StreamedStartAllowanceMs < 0 {
+		return nil, nil, resource.NewConfigValidationError(path,
+			errors.New("streamed_start_allowance_ms must not be negative"))
+	}
+	if c.StreamedRunwayMs != nil && *c.StreamedRunwayMs < minStreamedRunwayMs {
+		return nil, nil, resource.NewConfigValidationError(path,
+			fmt.Errorf("streamed_runway_ms must be at least %v", minStreamedRunwayMs))
 	}
 	motionName := c.MotionName
 	if motionName == "" {
@@ -115,6 +155,11 @@ type jog struct {
 	tickInterval    time.Duration
 	maxJointVelRads float64
 
+	// engageMu serializes start/stop against tick so stop returns only after
+	// the arm is parked and no further goal will be sent.
+	engageMu sync.Mutex
+	engaged  atomic.Bool
+
 	velMu      sync.RWMutex
 	velocities [6]float64
 
@@ -125,6 +170,35 @@ type jog struct {
 	// it on idle to avoid stale planning state leaking into the next session,
 	// and reopen on the next active tick.
 	pipelineOpen atomic.Bool
+
+	// streamed selects the streamed path in stream.go. session is the running
+	// streamed move, guarded by moveMu.
+	streamed         bool
+	streamVelMaxRads float64
+	streamAccMaxRads float64
+	streamRunway     time.Duration
+	streamMaxLag     time.Duration
+	session          *streamSession
+	// The frame system that the streamed path checks collisions against, or
+	// nil when the check is off.
+	frameSystem       framesystem.Service
+	collisionMarginMM float64
+	allowEmptyWorld   bool
+	startAllowance    time.Duration
+	// inputTimeout and lastInputAt let the streamed path treat an axis whose
+	// events have stopped as released. lastInputAt is the time of each axis's
+	// last event, in nanoseconds since epoch on the monotonic clock.
+	inputTimeout time.Duration
+	epoch        time.Time
+	lastInputAt  [6]atomic.Int64
+	// needNeutral blocks a streamed move until the input has been neutral: at
+	// construction and after start until neutralAfter, and after a failed
+	// move. lastError and collisionGeometries are reported by status. All are
+	// guarded by moveMu.
+	needNeutral         bool
+	neutralAfter        time.Time
+	lastError           string
+	collisionGeometries *geometryCounts
 
 	moveMu       sync.Mutex
 	moving       bool
@@ -184,6 +258,24 @@ func newJog(
 		gripperButton = defaultGripperButton
 	}
 
+	streamVelMaxDegs := firstNonNil(cfg.StreamedMaxJointVelDegsPerSec, defaultStreamedMaxJointVelDegsPerSec)
+	streamAccMaxDegs := firstNonNil(cfg.StreamedMaxJointAccDegsPerSec2, defaultStreamedMaxJointAccDegsPerSec2)
+	streamRunwayMs := firstNonNil(cfg.StreamedRunwayMs, defaultStreamedRunwayMs)
+	streamMaxLagMs := firstNonNil(cfg.StreamedMaxLagMs, defaultStreamedMaxLagMs)
+	inputTimeoutMs := firstNonNil(cfg.InputTimeoutMs, defaultInputTimeoutMs)
+	startAllowanceMs := firstNonNil(cfg.StreamedStartAllowanceMs, defaultStreamedStartAllowanceMs)
+	streamed := firstNonNil(cfg.Streamed, false)
+
+	var frameSystem framesystem.Service
+	if streamed && firstNonNil(cfg.StreamedCollisionCheck, true) {
+		frameSystem, err = framesystem.FromDependencies(deps)
+		if err != nil {
+			return nil, fmt.Errorf(
+				"frame system not available for the collision check (streamed_collision_check: false turns the check off): %w", err,
+			)
+		}
+	}
+
 	cancelCtx, cancelFunc := context.WithCancel(context.Background())
 	j := &jog{
 		Named:           conf.ResourceName().AsNamed(),
@@ -199,18 +291,37 @@ func newJog(
 		rotPerSec:       firstNonNil(cfg.RotationDegPerSec, defaultRotationDegPerSec),
 		tickInterval:    tickInterval(firstNonNil(cfg.TickHz, defaultTickHz)),
 		maxJointVelRads: utils.DegToRad(firstNonNil(cfg.MaxJointVelDegsPerSec, defaultMaxJointVelDegsPerSec)),
-		cancelCtx:       cancelCtx,
-		cancelFunc:      cancelFunc,
+		streamed:        streamed,
+		frameSystem:     frameSystem,
+		inputTimeout:    time.Duration(inputTimeoutMs * float64(time.Millisecond)),
+		epoch:           time.Now(),
+		needNeutral:     streamed,
+		neutralAfter:    time.Now().Add(streamNeutralSettle),
+		startAllowance:  time.Duration(startAllowanceMs * float64(time.Millisecond)),
+		allowEmptyWorld: firstNonNil(cfg.StreamedAllowEmptyWorld, false),
+
+		collisionMarginMM: firstNonNil(cfg.StreamedCollisionMarginMM, defaultStreamedCollisionMarginMM),
+		streamVelMaxRads:  utils.DegToRad(streamVelMaxDegs),
+		streamAccMaxRads:  utils.DegToRad(streamAccMaxDegs),
+		streamRunway:      time.Duration(streamRunwayMs * float64(time.Millisecond)),
+		streamMaxLag:      time.Duration(streamMaxLagMs * float64(time.Millisecond)),
+		cancelCtx:         cancelCtx,
+		cancelFunc:        cancelFunc,
 	}
+	// A rebuild must not hand the arm back to the input in streamed mode, so
+	// there the service starts only on the start command unless configured.
+	j.engaged.Store(firstNonNil(cfg.AutoStart, !streamed))
 
 	if err := j.subscribe(ctx, inRes); err != nil {
 		cancelFunc()
 		return nil, fmt.Errorf("subscribe to input_controller: %w", err)
 	}
 
-	if err := j.openPipeline(ctx); err != nil {
-		cancelFunc()
-		return nil, fmt.Errorf("open pipeline: %w", err)
+	if j.engaged.Load() && !j.streamed {
+		if err := j.openPipeline(ctx); err != nil {
+			cancelFunc()
+			return nil, fmt.Errorf("open pipeline: %w", err)
+		}
 	}
 
 	j.wg.Add(1)
@@ -223,6 +334,8 @@ func newJog(
 		"tick_interval_ms", j.tickInterval.Milliseconds(),
 		"translation_mm_per_sec", j.transPerSec,
 		"rotation_deg_per_sec", j.rotPerSec,
+		"streamed", j.streamed,
+		"engaged", j.engaged.Load(),
 	)
 	return j, nil
 }
@@ -287,30 +400,111 @@ func (j *jog) closePipeline(ctx context.Context) {
 	j.pipelineOpen.Store(false)
 }
 
-// DoCommand exposes current velocities so operators can sanity-check the input path.
-func (j *jog) DoCommand(_ context.Context, _ map[string]interface{}) (map[string]interface{}, error) {
-	j.velMu.RLock()
-	defer j.velMu.RUnlock()
-	return map[string]interface{}{
-		"velocities": map[string]float64{
-			"x":  j.velocities[0],
-			"y":  j.velocities[1],
-			"z":  j.velocities[2],
-			"rx": j.velocities[3],
-			"ry": j.velocities[4],
-			"rz": j.velocities[5],
-		},
-	}, nil
+// DoCommand accepts {"command": "start" | "stop" | "status"} and returns the
+// engagement status. Without a command it returns the current velocities.
+func (j *jog) DoCommand(ctx context.Context, cmd map[string]interface{}) (map[string]interface{}, error) {
+	name, ok := cmd["command"]
+	if !ok {
+		return map[string]interface{}{"velocities": j.velocityMap()}, nil
+	}
+	switch name {
+	case "start":
+		j.start()
+	case "stop":
+		j.stop(ctx)
+	case "status":
+	default:
+		return nil, fmt.Errorf("unknown command %v", name)
+	}
+	return j.status(), nil
+}
+
+func (j *jog) start() {
+	j.engageMu.Lock()
+	defer j.engageMu.Unlock()
+	j.moveMu.Lock()
+	j.lastError = ""
+	if j.streamed && !j.engaged.Load() {
+		j.needNeutral = true
+	}
+	j.moveMu.Unlock()
+	j.engaged.Store(true)
+}
+
+func (j *jog) stop(ctx context.Context) {
+	j.engageMu.Lock()
+	defer j.engageMu.Unlock()
+	j.engaged.Store(false)
+
+	if j.streamed {
+		j.stopStream(ctx)
+		return
+	}
+
+	j.moveMu.Lock()
+	wasMoving := j.moving
+	j.moving = false
+	j.virtualGoal = nil
+	j.moveMu.Unlock()
+
+	if wasMoving {
+		j.parkArm()
+	} else if j.pipelineOpen.Load() {
+		j.closePipeline(ctx)
+	}
+}
+
+func (j *jog) status() map[string]interface{} {
+	status := map[string]interface{}{
+		"running":    j.engaged.Load(),
+		"velocities": j.velocityMap(),
+	}
+	j.moveMu.Lock()
+	if j.lastError != "" {
+		status["last_error"] = j.lastError
+	}
+	if j.streamed {
+		switch {
+		case j.frameSystem == nil:
+			status["collision_check"] = "off"
+		case j.collisionGeometries == nil:
+			status["collision_check"] = "no move yet"
+		default:
+			status["collision_check"] = map[string]interface{}{
+				"arm_geometries":   j.collisionGeometries.moving,
+				"fixed_geometries": j.collisionGeometries.fixed,
+			}
+		}
+	}
+	j.moveMu.Unlock()
+	return status
+}
+
+func (j *jog) velocityMap() map[string]float64 {
+	v := j.currentVelocities()
+	return map[string]float64{
+		"x":  v[0],
+		"y":  v[1],
+		"z":  v[2],
+		"rx": v[3],
+		"ry": v[4],
+		"rz": v[5],
+	}
 }
 
 func (j *jog) Close(ctx context.Context) error {
+	if j.streamed {
+		j.stop(ctx)
+	}
 	j.cancelFunc()
 	j.wg.Wait()
-	j.closePipeline(ctx)
+	if j.pipelineOpen.Load() {
+		j.closePipeline(ctx)
+	}
 	return nil
 }
 
-func firstNonNil(p *float64, def float64) float64 {
+func firstNonNil[T any](p *T, def T) T {
 	if p == nil {
 		return def
 	}

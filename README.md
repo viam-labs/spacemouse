@@ -28,7 +28,14 @@ Config:
 | `serial`     | no       | HID serial number — needed to disambiguate identical twins. |
 
 Run the discovery service once to find the IDs for the device plugged in.
-Axis values are normalized to `[-1, 1]`.
+Axis values are normalized to `[-1, 1]`. The controller sends a
+`PositionChangeAbs` event when an axis value changes, and repeats the value of
+an axis that is held deflected every 100 ms. The repeat runs on the read
+loop's clock, so a consumer can tell a steady hold from a read loop that has
+stopped. A read that times out means that the device has nothing to report,
+not that it has disconnected. When a device sends no report for 500 ms, the
+controller sends zero for every deflected axis, so a held deflection does not
+outlast a device that has stopped reporting.
 
 ### `viam:spacemouse:discovery` (discovery service)
 
@@ -42,8 +49,16 @@ Jogs an arm's end effector from a 6-axis input_controller via the motion
 service's teleop pipeline. TCP speed is bounded directly by
 `translation_mm_per_sec` and `rotation_deg_per_sec`.
 
-See [TELEOP.md](TELEOP.md) for config, tuning, and a speed-knob table
-(careful alignment vs. general vs. rapid repositioning).
+For an arm that stops between the teleop pipeline's moves, such as a Universal
+Robots arm, set `streamed` to `true`. The service then drives the arm with one
+continuous streamed move for each jog. A Universal Robots arm's config must set
+`reject_move_request_threshold_deg` for that.
+In streamed mode the service checks each step for collisions against the
+machine's frame system, treats an axis that sends no event for 300 ms as
+released, and starts only on the `start` command unless `auto_start` is set.
+
+See [TELEOP.md](TELEOP.md) for config, tuning, streamed mode, and a speed-knob
+table (careful alignment vs. general vs. rapid repositioning).
 
 ## Host setup
 

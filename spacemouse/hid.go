@@ -15,6 +15,23 @@ import (
 // would apply, so we don't re-emit when the user holds a steady deflection.
 const axisEpsilon = 1.0 / 350.0
 
+const (
+	// While an axis is deflected and its value does not change, the reader
+	// repeats the value this often, so that a consumer can tell a steady hold
+	// from a reader that has stopped. The repeat runs on the read loop's
+	// clock, not on the device's reports, so it shows that the loop is
+	// running and that reads return.
+	axisRepeatInterval = 100 * time.Millisecond
+	// How long one read waits for a report. It is shorter than
+	// axisRepeatInterval so that the loop comes round in time to repeat.
+	readPollInterval = 50 * time.Millisecond
+	// When a device sends no report for this long, the reader sets every
+	// axis to zero, so that a device that stops reporting while an axis is
+	// held does not leave the deflection in place. The device stays
+	// connected, because an idle device also sends no reports.
+	readSilenceLimit = 500 * time.Millisecond
+)
+
 // Reader runs the HID I/O loop for a single SpaceMouse device.
 type Reader struct {
 	dev     Device
@@ -27,6 +44,7 @@ type Reader struct {
 	hidDev      hidHandle
 	connected   bool
 	lastAxes    [6]float64
+	lastAxisAt  [6]time.Time
 	lastButtons map[input.Control]bool
 }
 
@@ -132,26 +150,50 @@ func (r *Reader) closeHandle() {
 
 func (r *Reader) readLoop(ctx context.Context, h hidHandle) {
 	buf := make([]byte, 64)
+	lastReport := time.Now()
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		n, err := h.ReadWithTimeout(buf, 500*time.Millisecond)
-		if err != nil {
+		n, err := h.ReadWithTimeout(buf, readPollInterval)
+		// go-hid returns ErrTimeout on an idle puck, not (0, nil); treat it as "no data this window" and keep reading.
+		if err != nil && !errors.Is(err, hid.ErrTimeout) {
 			if errors.Is(err, context.Canceled) {
 				return
-			}
-			// go-hid returns ErrTimeout on an idle puck, not (0, nil); treat it as "no data this window" and keep reading.
-			if errors.Is(err, hid.ErrTimeout) {
-				continue
 			}
 			r.logger.CDebugw(ctx, "hid read error, treating as disconnect", "device", r.dev.Name, "err", err)
 			return
 		}
-		if n <= 0 {
-			continue
+		now := time.Now()
+		if n > 0 {
+			lastReport = now
+			r.handleReport(buf[:n])
+		} else if now.Sub(lastReport) >= readSilenceLimit {
+			r.zeroAxes(now)
 		}
-		r.handleReport(buf[:n])
+		r.repeatHeldAxes(now)
+	}
+}
+
+// repeatHeldAxes emits again the value of every deflected axis whose last
+// event is at least axisRepeatInterval old.
+func (r *Reader) repeatHeldAxes(now time.Time) {
+	for axis := AxisX; axis <= AxisRZ; axis++ {
+		r.mu.Lock()
+		v := r.lastAxes[axis]
+		due := v != 0 && now.Sub(r.lastAxisAt[axis]) >= axisRepeatInterval
+		if due {
+			r.lastAxisAt[axis] = now
+		}
+		r.mu.Unlock()
+		if due {
+			r.onEvent(input.Event{
+				Time:    now,
+				Event:   input.PositionChangeAbs,
+				Control: axis.Control(),
+				Value:   v,
+			})
+		}
 	}
 }
 
@@ -173,6 +215,7 @@ func (r *Reader) handleReport(report []byte) {
 			continue
 		}
 		r.lastAxes[axis] = v
+		r.lastAxisAt[axis] = now
 		r.mu.Unlock()
 		r.onEvent(input.Event{
 			Time:    now,
@@ -230,17 +273,7 @@ func (r *Reader) emitConnect() {
 func (r *Reader) emitDisconnect() {
 	now := time.Now()
 	r.mu.Lock()
-	for i := range r.lastAxes {
-		if r.lastAxes[i] != 0 {
-			r.lastAxes[i] = 0
-			r.onEvent(input.Event{
-				Time:    now,
-				Event:   input.PositionChangeAbs,
-				Control: AxisIndex(i).Control(),
-				Value:   0,
-			})
-		}
-	}
+	r.zeroAxesLocked(now)
 	for c, pressed := range r.lastButtons {
 		if pressed {
 			r.lastButtons[c] = false
@@ -260,6 +293,27 @@ func (r *Reader) emitDisconnect() {
 			Control: c,
 			Value:   0,
 		})
+	}
+}
+
+// zeroAxes sets every deflected axis to zero and emits the change.
+func (r *Reader) zeroAxes(now time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.zeroAxesLocked(now)
+}
+
+func (r *Reader) zeroAxesLocked(now time.Time) {
+	for i := range r.lastAxes {
+		if r.lastAxes[i] != 0 {
+			r.lastAxes[i] = 0
+			r.onEvent(input.Event{
+				Time:    now,
+				Event:   input.PositionChangeAbs,
+				Control: AxisIndex(i).Control(),
+				Value:   0,
+			})
+		}
 	}
 }
 
