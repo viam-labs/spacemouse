@@ -3,6 +3,7 @@ package spacemouse
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 
@@ -14,6 +15,23 @@ import (
 // Larger than sensor jitter but below any realistic deadband a consumer
 // would apply, so we don't re-emit when the user holds a steady deflection.
 const axisEpsilon = 1.0 / 350.0
+
+const (
+	// While an axis is deflected and its value does not change, the reader
+	// repeats the value this often, so that a consumer can tell a steady hold
+	// from a reader that has stopped. The repeat runs on the read loop's
+	// clock, not on the device's reports, so it shows that the loop is
+	// running and that reads return.
+	axisRepeatInterval = 100 * time.Millisecond
+	// How long one read waits for a report. It is shorter than
+	// axisRepeatInterval so that the loop comes round in time to repeat.
+	readPollInterval = 50 * time.Millisecond
+	// When a device sends no report for this long, the reader sets every
+	// axis to zero, so that a device that stops reporting while an axis is
+	// held does not leave the deflection in place. The device stays
+	// connected, because an idle device also sends no reports.
+	readSilenceLimit = 500 * time.Millisecond
+)
 
 // Reader runs the HID I/O loop for a single SpaceMouse device.
 type Reader struct {
@@ -27,6 +45,7 @@ type Reader struct {
 	hidDev      hidHandle
 	connected   bool
 	lastAxes    [6]float64
+	lastAxisAt  [6]time.Time
 	lastButtons map[input.Control]bool
 }
 
@@ -39,13 +58,40 @@ var hidOpen = func(vid, pid uint16, serial, path string) (hidHandle, error) {
 	if err := hid.Init(); err != nil {
 		return nil, err
 	}
-	if path != "" {
-		return hid.OpenPath(path)
+	if path == "" {
+		var infos []hid.DeviceInfo
+		if err := hid.Enumerate(vid, pid, func(info *hid.DeviceInfo) error {
+			infos = append(infos, *info)
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		var err error
+		if path, err = multiAxisPath(infos, vid, pid, serial); err != nil {
+			return nil, err
+		}
 	}
-	if serial == "" {
-		return hid.OpenFirst(vid, pid)
+	return hid.OpenPath(path)
+}
+
+// multiAxisPath returns the path of the first Multi-axis Controller interface
+// among infos with the given serial, or with any serial when serial is empty.
+// The path is looked up at each open because the OS numbers the device's
+// paths, such as /dev/hidraw0, again when the device or the host restarts.
+func multiAxisPath(infos []hid.DeviceInfo, vid, pid uint16, serial string) (string, error) {
+	for _, info := range infos {
+		if info.UsagePage != usagePageGenericDesktop || info.Usage != usageMultiAxisCtrl {
+			continue
+		}
+		if serial != "" && info.SerialNbr != serial {
+			continue
+		}
+		return info.Path, nil
 	}
-	return hid.Open(vid, pid, serial)
+	if serial != "" {
+		return "", fmt.Errorf("no multi-axis controller with vendor_id=%04x product_id=%04x serial=%q is connected", vid, pid, serial)
+	}
+	return "", fmt.Errorf("no multi-axis controller with vendor_id=%04x product_id=%04x is connected", vid, pid)
 }
 
 // NewReader constructs a Reader for the given device entry. If path is
@@ -91,6 +137,9 @@ func (r *Reader) Snapshot() ([6]float64, map[input.Control]bool) {
 // Run drives the open → read → close → retry cycle until ctx is cancelled.
 func (r *Reader) Run(ctx context.Context) {
 	backoff := 250 * time.Millisecond
+	// The error of the last failed open since the device was last open, so
+	// that a retry that fails in the same way is not logged again.
+	var openErr string
 	for {
 		if ctx.Err() != nil {
 			r.emitDisconnect()
@@ -98,11 +147,18 @@ func (r *Reader) Run(ctx context.Context) {
 		}
 		h, err := hidOpen(r.dev.VendorID, r.dev.ProductID, r.serial, r.path)
 		if err != nil {
-			r.logger.CDebugw(ctx, "hid open failed, will retry", "device", r.dev.Name, "err", err)
+			if err.Error() != openErr {
+				openErr = err.Error()
+				r.logger.CWarnw(ctx, "cannot open the SpaceMouse; retrying until it opens", "device", r.dev.Name, "err", err)
+			}
 			if !sleep(ctx, backoff) {
 				return
 			}
 			continue
+		}
+		if openErr != "" {
+			openErr = ""
+			r.logger.CInfow(ctx, "opened the SpaceMouse", "device", r.dev.Name)
 		}
 		r.setHandle(h, true)
 		r.emitConnect()
@@ -132,26 +188,50 @@ func (r *Reader) closeHandle() {
 
 func (r *Reader) readLoop(ctx context.Context, h hidHandle) {
 	buf := make([]byte, 64)
+	lastReport := time.Now()
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		n, err := h.ReadWithTimeout(buf, 500*time.Millisecond)
-		if err != nil {
+		n, err := h.ReadWithTimeout(buf, readPollInterval)
+		// go-hid returns ErrTimeout on an idle puck, not (0, nil); treat it as "no data this window" and keep reading.
+		if err != nil && !errors.Is(err, hid.ErrTimeout) {
 			if errors.Is(err, context.Canceled) {
 				return
-			}
-			// go-hid returns ErrTimeout on an idle puck, not (0, nil); treat it as "no data this window" and keep reading.
-			if errors.Is(err, hid.ErrTimeout) {
-				continue
 			}
 			r.logger.CDebugw(ctx, "hid read error, treating as disconnect", "device", r.dev.Name, "err", err)
 			return
 		}
-		if n <= 0 {
-			continue
+		now := time.Now()
+		if n > 0 {
+			lastReport = now
+			r.handleReport(buf[:n])
+		} else if now.Sub(lastReport) >= readSilenceLimit {
+			r.zeroAxes(now)
 		}
-		r.handleReport(buf[:n])
+		r.repeatHeldAxes(now)
+	}
+}
+
+// repeatHeldAxes emits again the value of every deflected axis whose last
+// event is at least axisRepeatInterval old.
+func (r *Reader) repeatHeldAxes(now time.Time) {
+	for axis := AxisX; axis <= AxisRZ; axis++ {
+		r.mu.Lock()
+		v := r.lastAxes[axis]
+		due := v != 0 && now.Sub(r.lastAxisAt[axis]) >= axisRepeatInterval
+		if due {
+			r.lastAxisAt[axis] = now
+		}
+		r.mu.Unlock()
+		if due {
+			r.onEvent(input.Event{
+				Time:    now,
+				Event:   input.PositionChangeAbs,
+				Control: axis.Control(),
+				Value:   v,
+			})
+		}
 	}
 }
 
@@ -173,6 +253,7 @@ func (r *Reader) handleReport(report []byte) {
 			continue
 		}
 		r.lastAxes[axis] = v
+		r.lastAxisAt[axis] = now
 		r.mu.Unlock()
 		r.onEvent(input.Event{
 			Time:    now,
@@ -230,17 +311,7 @@ func (r *Reader) emitConnect() {
 func (r *Reader) emitDisconnect() {
 	now := time.Now()
 	r.mu.Lock()
-	for i := range r.lastAxes {
-		if r.lastAxes[i] != 0 {
-			r.lastAxes[i] = 0
-			r.onEvent(input.Event{
-				Time:    now,
-				Event:   input.PositionChangeAbs,
-				Control: AxisIndex(i).Control(),
-				Value:   0,
-			})
-		}
-	}
+	r.zeroAxesLocked(now)
 	for c, pressed := range r.lastButtons {
 		if pressed {
 			r.lastButtons[c] = false
@@ -260,6 +331,27 @@ func (r *Reader) emitDisconnect() {
 			Control: c,
 			Value:   0,
 		})
+	}
+}
+
+// zeroAxes sets every deflected axis to zero and emits the change.
+func (r *Reader) zeroAxes(now time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.zeroAxesLocked(now)
+}
+
+func (r *Reader) zeroAxesLocked(now time.Time) {
+	for i := range r.lastAxes {
+		if r.lastAxes[i] != 0 {
+			r.lastAxes[i] = 0
+			r.onEvent(input.Event{
+				Time:    now,
+				Event:   input.PositionChangeAbs,
+				Control: AxisIndex(i).Control(),
+				Value:   0,
+			})
+		}
 	}
 }
 
